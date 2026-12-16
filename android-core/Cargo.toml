@@ -1,0 +1,11 @@
+[package]
+name = "kokodisplay_android"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kokodisplay-protocol = { path = "../protocol" }
+jni = "0.21"

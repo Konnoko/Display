@@ -1,0 +1,343 @@
+use anyhow::{anyhow, Context, Result};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::thread;
+use std::time::Duration;
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    POINTL,
+};
+use windows::Win32::Graphics::Gdi::{
+    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_NORESET,
+    CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION,
+    DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::CreateEventW;
+
+// GUID oficial de interfaz del Parsec Virtual Display Driver (nomi-san/parsec-vdd)
+const PARSEC_VDD_GUID: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
+
+const IOCTL_VDD_ADD: u32 = 0x0022_E004;
+const IOCTL_VDD_REMOVE: u32 = 0x0022_E008;
+const IOCTL_VDD_UPDATE: u32 = 0x0022_A00C;
+
+pub struct VirtualMonitor {
+    handle: Option<HANDLE>,
+    display_index: Option<u32>,
+    pub device_name: String,
+}
+
+impl VirtualMonitor {
+    /// Intenta conectar con Parsec VDD para crear una pantalla al vuelo.
+    /// Si no está instalado, busca un monitor virtual existente (SudoVDA o MttVDD).
+    pub fn attach_or_find(width: u32, height: u32, refresh_hz: u32) -> Result<Self> {
+        match open_parsec_vdd_device() {
+            Ok(handle) => {
+                let in_buf = [0u8; 32];
+                let mut out_buf = [0u8; 4];
+                vdd_ioctl(handle, IOCTL_VDD_ADD, &in_buf, Some(&mut out_buf))
+                    .context("No se pudo añadir el monitor virtual en Parsec VDD (IOCTL_VDD_ADD)")?;
+                let display_index = u32::from_le_bytes(out_buf);
+                let _ = vdd_ioctl(handle, IOCTL_VDD_UPDATE, &in_buf, None);
+
+                // Esperar a que Windows enumere la nueva salida WDDM/IddCx
+                let mut device_name = None;
+                for _ in 0..8 {
+                    thread::sleep(Duration::from_millis(250));
+                    if let Some(name) = find_virtual_display_device_name() {
+                        device_name = Some(name);
+                        break;
+                    }
+                }
+                let device_name = device_name
+                    .context("Parsec VDD añadió el monitor pero Windows aún no lo expone")?;
+
+                let mut vm = Self {
+                    handle: Some(handle),
+                    display_index: Some(display_index),
+                    device_name,
+                };
+                vm.set_resolution(width, height, refresh_hz)?;
+                return Ok(vm);
+            }
+            Err(e) => {
+                crate::tray_ui::push_log(&format!("Aviso Parsec VDD: {:#}", e));
+            }
+        }
+
+        // Fallback automático a Virtual-Display-Driver (MttVDD) o SudoVDA ya activos
+        let device_name = find_virtual_display_device_name().ok_or_else(|| {
+            anyhow!(
+                "No se detectó ningún driver virtual. Instala Parsec VDD (winget install -e --id Parsec.ParsecVDD) o Virtual-Display-Driver (MttVDD) / SudoVDA."
+            )
+        })?;
+
+        let mut vm = Self {
+            handle: None,
+            display_index: None,
+            device_name,
+        };
+        vm.set_resolution(width, height, refresh_hz)?;
+        Ok(vm)
+    }
+
+    /// Mantiene vivo el monitor virtual en Parsec VDD (llamar cada ~100ms si se usa Parsec VDD).
+    pub fn ping_keepalive(&self) {
+        if let Some(handle) = self.handle {
+            let in_buf = [0u8; 32];
+            let _ = vdd_ioctl(handle, IOCTL_VDD_UPDATE, &in_buf, None);
+        }
+    }
+
+    /// Ajusta la resolución del monitor virtual a la resolución exacta de la Tab A9 (ej. 1340x800).
+    pub fn set_resolution(&mut self, width: u32, height: u32, refresh_hz: u32) -> Result<()> {
+        let wide_name: Vec<u16> = OsStr::new(&self.device_name).encode_wide().chain(Some(0)).collect();
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+
+        let ok = unsafe {
+            EnumDisplaySettingsW(PCWSTR(wide_name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
+                .as_bool()
+                || EnumDisplaySettingsW(PCWSTR(wide_name.as_ptr()), ENUM_REGISTRY_SETTINGS, &mut dm)
+                    .as_bool()
+        };
+        if !ok {
+            dm.dmBitsPerPel = 32;
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+        }
+
+        // Posicionar a la derecha del monitor principal (x = ancho primario)
+        let primary_right = primary_monitor_right_edge();
+        let mut target_w = width;
+        let mut target_h = height;
+        let mut res = apply_mode(&wide_name, &mut dm, target_w, target_h, refresh_hz, primary_right);
+
+        // Si el driver aún no tiene 1340x800 registrado, usar 1280x800 estándar (misma proporción 16:10)
+        if res.0 == -2 && (width != 1280 || height != 800) {
+            crate::tray_ui::push_log(&format!(
+                "El driver rechazó {}x{} (DISP_CHANGE_BADMODE). Usando 1280x800 automáticamente.",
+                width, height
+            ));
+            target_w = 1280;
+            target_h = 800;
+            res = apply_mode(&wide_name, &mut dm, target_w, target_h, refresh_hz, primary_right);
+        }
+
+        if res.0 != 0 {
+            return Err(anyhow!(
+                "ChangeDisplaySettingsExW falló con código {} para {}x{}",
+                res.0, target_w, target_h
+            ));
+        }
+
+        // Aplicar cambios globales sin reiniciar
+        unsafe {
+            ChangeDisplaySettingsExW(PCWSTR::null(), None, None, Default::default(), None);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VirtualMonitor {
+    fn drop(&mut self) {
+        if let (Some(handle), Some(idx)) = (self.handle, self.display_index) {
+            let mut in_buf = [0u8; 32];
+            in_buf[0..4].copy_from_slice(&idx.to_le_bytes());
+            let _ = vdd_ioctl(handle, IOCTL_VDD_REMOVE, &in_buf, None);
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn vdd_ioctl(
+    handle: HANDLE,
+    code: u32,
+    in_buf: &[u8],
+    out_buf: Option<&mut [u8]>,
+) -> Result<u32> {
+    unsafe {
+        let event = CreateEventW(None, true, false, None)?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut returned = 0u32;
+        let (out_ptr, out_len) = match out_buf {
+            Some(buf) => (Some(buf.as_mut_ptr() as *mut _), buf.len() as u32),
+            None => (None, 0),
+        };
+
+        let res = DeviceIoControl(
+            handle,
+            code,
+            Some(in_buf.as_ptr() as *const _),
+            in_buf.len() as u32,
+            out_ptr,
+            out_len,
+            Some(&mut returned),
+            Some(&mut overlapped),
+        );
+
+        let wait_res = match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                GetOverlappedResult(handle, &overlapped, &mut returned, true)
+            }
+            Err(e) => Err(e),
+        };
+        let _ = CloseHandle(event);
+        wait_res?;
+        Ok(returned)
+    }
+}
+
+fn apply_mode(
+    wide_name: &[u16],
+    dm: &mut DEVMODEW,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    primary_right: i32,
+) -> DISP_CHANGE {
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION | DM_DISPLAYORIENTATION;
+    dm.dmPelsWidth = width;
+    dm.dmPelsHeight = height;
+    dm.dmDisplayFrequency = refresh_hz;
+    dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: primary_right, y: 0 };
+    unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            Some(dm),
+            None,
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            None,
+        )
+    }
+}
+
+fn open_parsec_vdd_device() -> Result<HANDLE> {
+    unsafe {
+        let dev_info = SetupDiGetClassDevsW(
+            Some(&PARSEC_VDD_GUID),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )?;
+
+        let mut iface_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+
+        let found = SetupDiEnumDeviceInterfaces(dev_info, None, &PARSEC_VDD_GUID, 0, &mut iface_data);
+        if found.is_err() {
+            let _ = SetupDiDestroyDeviceInfoList(dev_info);
+            return Err(anyhow!("Interfaz Parsec VDD no presente"));
+        }
+
+        let mut required_size = 0u32;
+        let _ = SetupDiGetDeviceInterfaceDetailW(
+            dev_info,
+            &iface_data,
+            None,
+            0,
+            Some(&mut required_size),
+            None,
+        );
+        if required_size == 0 {
+            let _ = SetupDiDestroyDeviceInfoList(dev_info);
+            return Err(anyhow!("No se pudo consultar la ruta de Parsec VDD"));
+        }
+
+        let mut buffer = vec![0u8; required_size as usize];
+        let detail = &mut *(buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        detail.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+
+        SetupDiGetDeviceInterfaceDetailW(
+            dev_info,
+            &iface_data,
+            Some(detail),
+            required_size,
+            None,
+            None,
+        )?;
+
+        let path_ptr = detail.DevicePath.as_ptr();
+        let handle = CreateFileW(
+            PCWSTR(path_ptr),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            None,
+        )?;
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(anyhow!("No se pudo abrir el handle de Parsec VDD"));
+        }
+        Ok(handle)
+    }
+}
+
+pub fn find_virtual_display_device_name() -> Option<String> {
+    unsafe {
+        let mut fallback_unattached: Option<String> = None;
+        let mut idx = 0u32;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if !EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            let adapter = String::from_utf16_lossy(&dd.DeviceString)
+                .trim_end_matches('\0')
+                .to_lowercase();
+            let is_virtual = adapter.contains("parsec")
+                || adapter.contains("sudovda")
+                || adapter.contains("virtual display")
+                || adapter.contains("mtt");
+
+            if is_virtual {
+                let name = String::from_utf16_lossy(&dd.DeviceName)
+                    .trim_end_matches('\0')
+                    .to_string();
+                let attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+                if attached {
+                    return Some(name);
+                }
+                if fallback_unattached.is_none() {
+                    fallback_unattached = Some(name);
+                }
+            }
+            idx += 1;
+        }
+        fallback_unattached
+    }
+}
+
+fn primary_monitor_right_edge() -> i32 {
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+            return dm.dmPelsWidth as i32;
+        }
+    }
+    1920
+}
