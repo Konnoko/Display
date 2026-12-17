@@ -35,6 +35,8 @@ struct CursorShape {
     width: u32,
     height: u32,
     pitch: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
     data: Vec<u8>,
 }
 
@@ -82,7 +84,7 @@ impl DxgiMonitorCapturer {
                         let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0) as u32;
                         let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0) as u32;
                         if width == 0 || height == 0 {
-                            return Err(anyhow!("Monitor {} sin dimensiones activas todavía", target_gdi_device));
+                            return Err(anyhow!("Display {} has zero active dimensions", target_gdi_device));
                         }
                         let cache = create_surface_cache(&device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM)?;
                         return Ok(Self {
@@ -104,7 +106,7 @@ impl DxgiMonitorCapturer {
                 adapter_idx += 1;
             }
         }
-        Err(anyhow!("Salida DXGI no encontrada para {}", target_gdi_device))
+        Err(anyhow!("DXGI output not found for {}", target_gdi_device))
     }
 
     /// Libera la duplicación previa y la recrea tras DXGI_ERROR_ACCESS_LOST (devuelve true si cambió la resolución).
@@ -128,7 +130,7 @@ impl DxgiMonitorCapturer {
                         let new_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0) as u32;
                         let new_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0) as u32;
                         if new_w == 0 || new_h == 0 {
-                            return Err(anyhow!("Dimensiones DXGI en cero durante cambio de modo"));
+                            return Err(anyhow!("DXGI dimensions are zero during mode switch"));
                         }
                         let output1: IDXGIOutput1 = output.cast()?;
                         let dup = output1.DuplicateOutput(&self.device)?;
@@ -151,7 +153,7 @@ impl DxgiMonitorCapturer {
                 adapter_idx += 1;
             }
         }
-        Err(anyhow!("Salida DXGI no disponible aún para {}", target_gdi_device))
+        Err(anyhow!("DXGI output not available yet for {}", target_gdi_device))
     }
 
     /// Adquiere un frame si cambió el escritorio o se movió el cursor en este monitor (VFR: ahorra NVENC y VRAM).
@@ -194,6 +196,8 @@ impl DxgiMonitorCapturer {
                                         width: shape_info.Width,
                                         height: shape_info.Height,
                                         pitch: shape_info.Pitch,
+                                        hotspot_x: shape_info.HotSpot.x,
+                                        hotspot_y: shape_info.HotSpot.y,
                                         data: buf,
                                     });
                                 }
@@ -247,7 +251,14 @@ impl DxgiMonitorCapturer {
                     Ok(CaptureOutcome::Frame(out_tex))
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(CaptureOutcome::Timeout),
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                Err(e)
+                    if e.code() == DXGI_ERROR_ACCESS_LOST
+                        || e.code().0 == (0x887A_0022u32 as i32) // DXGI_ERROR_ACCESS_DENIED (Snipping / ALT+SHIFT+S overlay)
+                        || e.code().0 == (0x887A_0001u32 as i32) // DXGI_ERROR_INVALID_CALL
+                        || e.code().0 == (0x887A_0007u32 as i32) // DXGI_ERROR_DEVICE_RESET
+                        || e.code().0 == (0x8007_0005u32 as i32) // E_ACCESSDENIED
+                =>
+                {
                     self.duplication = None;
                     self.has_desktop_frame = false;
                     Ok(CaptureOutcome::AccessLost)
@@ -265,7 +276,7 @@ impl DxgiMonitorCapturer {
         let cache = self
             .cache
             .as_ref()
-            .ok_or_else(|| anyhow!("Caché de textura no inicializada"))?;
+            .ok_or_else(|| anyhow!("Texture cache not initialized"))?;
 
         if !self.cursor_visible {
             return Ok(cache.desktop_tex.clone());
@@ -289,8 +300,8 @@ impl DxgiMonitorCapturer {
             return Ok(cache.desktop_tex.clone());
         }
 
-        let draw_x = self.cursor_pos.x;
-        let draw_y = self.cursor_pos.y;
+        let draw_x = self.cursor_pos.x - shape.hotspot_x;
+        let draw_y = self.cursor_pos.y - shape.hotspot_y;
         let dst_left = draw_x.max(0);
         let dst_top = draw_y.max(0);
         let dst_right = (draw_x + cur_w as i32).min(cache.width as i32);
@@ -299,8 +310,11 @@ impl DxgiMonitorCapturer {
             return Ok(cache.desktop_tex.clone());
         }
 
-        let src_off_x = (dst_left - draw_x) as u32;
-        let src_off_y = (dst_top - draw_y) as u32;
+        let src_off_x = (dst_left - draw_x).max(0) as u32;
+        let src_off_y = (dst_top - draw_y).max(0) as u32;
+        if src_off_x >= cur_w || src_off_y >= cur_h {
+            return Ok(cache.desktop_tex.clone());
+        }
         let copy_w = ((dst_right - dst_left) as u32).min(PATCH_MAX_SIZE);
         let copy_h = ((dst_bottom - dst_top) as u32).min(PATCH_MAX_SIZE);
 
@@ -470,6 +484,8 @@ fn fallback_arrow_shape() -> CursorShape {
         width: 12,
         height: 18,
         pitch: 12 * 4,
+        hotspot_x: 0,
+        hotspot_y: 0,
         data,
     }
 }

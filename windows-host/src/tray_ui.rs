@@ -2,15 +2,17 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, FrameRect, SetBkColor,
-    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ,
-    LOGFONTW, OPAQUE, TRANSPARENT,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, FrameRect,
+    InvalidateRect, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::{
@@ -23,53 +25,72 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuItem, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowTextW, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
-    MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFONT, WM_SETICON,
-    WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CheckMenuItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextW,
+    LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    HICON, HMENU, IDC_ARROW, IDI_APPLICATION, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WM_TRAYICON: u32 = WM_APP + 1;
+
 const ID_TRAY_OPEN: usize = 1001;
 const ID_TRAY_AUTOSTART: usize = 1002;
 const ID_TRAY_EXIT: usize = 1003;
 
 const ID_LBL_TITLE: usize = 2001;
-const ID_LBL_SUBTITLE: usize = 2002;
+const ID_BTN_TRAY: usize = 2002;
 const ID_LBL_STATUS: usize = 2003;
-const ID_LBL_NETWORK: usize = 2004;
-const ID_CHK_AUTOSTART: usize = 2005;
-const ID_BTN_FPS: usize = 2006;
-const ID_BTN_ADB: usize = 2007;
-const ID_BTN_HIDE: usize = 2008;
-const ID_BTN_CLEAR: usize = 2009;
-const ID_LBL_LOGS: usize = 2010;
-const ID_EDIT_LOGS: usize = 2011;
+const ID_LBL_USB: usize = 2004;
+const ID_BTN_ENABLE_USB: usize = 2005;
+const ID_LBL_WIFI: usize = 2006;
+const ID_BTN_COPY_IP: usize = 2007;
+const ID_LBL_VFR: usize = 2008;
+const ID_BTN_FPS30: usize = 2009;
+const ID_BTN_FPS45: usize = 2010;
+const ID_BTN_FPS60: usize = 2011;
+const ID_CHK_AUTOSTART: usize = 2012;
+const ID_LBL_LOGS: usize = 2013;
+const ID_BTN_CLEAR: usize = 2014;
+const ID_EDIT_LOGS: usize = 2015;
 
-const BS_AUTOCHECKBOX_STYLE: u32 = 0x0003;
 const BS_OWNERDRAW_STYLE: u32 = 0x000B;
 const ES_MULTILINE_STYLE: u32 = 0x0004;
 const ES_AUTOVSCROLL_STYLE: u32 = 0x0040;
 const ES_READONLY_STYLE: u32 = 0x0800;
-const BM_GETCHECK_MSG: u32 = 0x00F0;
-const BM_SETCHECK_MSG: u32 = 0x00F1;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_SCROLLCARET_MSG: u32 = 0x00B7;
 
+// RGB color constants matching the minimalist moss-green aesthetic
+const COL_CANVAS: u32 = 0x0013_1711; // #111713
+const COL_EDIT_BG: u32 = 0x000F_120D; // #0D120F
+const COL_BTN_NORMAL: u32 = 0x0022_291E; // #1E2922
+const COL_BTN_PRESSED: u32 = 0x0039_4531; // #314539
+const COL_BTN_ACCENT: u32 = 0x004B_6935; // #35694B
+const COL_BORDER_NORMAL: u32 = 0x003B_4733; // #33473B
+const COL_BORDER_ACCENT: u32 = 0x0070_9A52; // #529A70
+
+const TXT_WHITE: COLORREF = COLORREF(0x00EF_F2EE); // #EEF2EF
+const TXT_MINT: COLORREF = COLORREF(0x00B0_E38F); // #8FE3B0
+const TXT_AMBER: COLORREF = COLORREF(0x006B_C0F2); // #F2C06B
+
 struct SharedUiState {
     status_text: String,
-    network_text: String,
+    usb_text: String,
+    wifi_text: String,
+    wifi_ip_only: String,
     logs: VecDeque<String>,
     logs_dirty: bool,
     status_dirty: bool,
     fps_dirty: bool,
+    autostart_checked: bool,
     tray_tip_shown: bool,
     target_fps: Arc<AtomicU8>,
     on_adb_click: Option<Box<dyn Fn() + Send + Sync>>,
@@ -80,12 +101,15 @@ static UI_STATE: OnceLock<Mutex<SharedUiState>> = OnceLock::new();
 fn ui_state() -> &'static Mutex<SharedUiState> {
     UI_STATE.get_or_init(|| {
         Mutex::new(SharedUiState {
-            status_text: "En espera — Monitor virtual apagado (0 MB VRAM)".to_string(),
-            network_text: "USB: 127.0.0.1:29500  |  Wi-Fi: detectando IP...".to_string(),
+            status_text: "Standby — Virtual display off (0 MB VRAM)".to_string(),
+            usb_text: "USB (ADB): 127.0.0.1:29500".to_string(),
+            wifi_text: "Wi-Fi LAN: detecting...".to_string(),
+            wifi_ip_only: "127.0.0.1:29500".to_string(),
             logs: VecDeque::with_capacity(220),
             logs_dirty: true,
             status_dirty: true,
             fps_dirty: true,
+            autostart_checked: is_autostart_enabled(),
             tray_tip_shown: false,
             target_fps: Arc::new(AtomicU8::new(45)),
             on_adb_click: None,
@@ -109,7 +133,14 @@ pub fn set_status(status: &str) {
 
 pub fn set_network_info(info: &str) {
     if let Ok(mut st) = ui_state().lock() {
-        st.network_text = info.to_string();
+        if let Some(pos) = info.find("Wi-Fi:") {
+            let part = info[pos + 6..].trim();
+            st.wifi_text = format!("Wi-Fi LAN: {}", part);
+            st.wifi_ip_only = part.to_string();
+        } else {
+            st.wifi_text = format!("Wi-Fi LAN: {}", info);
+            st.wifi_ip_only = info.to_string();
+        }
         st.status_dirty = true;
     }
 }
@@ -132,19 +163,24 @@ pub fn push_log(msg: &str) {
 
 struct GdiHandles {
     bg_brush: HBRUSH,
-    log_brush: HBRUSH,
-    btn_brush: HBRUSH,
+    edit_brush: HBRUSH,
+    btn_normal_brush: HBRUSH,
     btn_pressed_brush: HBRUSH,
-    border_brush: HBRUSH,
-    accent_border_brush: HBRUSH,
+    btn_accent_brush: HBRUSH,
+    border_normal_brush: HBRUSH,
+    border_accent_brush: HBRUSH,
     font_title: HFONT,
     font_ui: HFONT,
+    font_bold: HFONT,
     font_mono: HFONT,
     app_icon: HICON,
     hwnd_status: HWND,
-    hwnd_network: HWND,
+    hwnd_usb: HWND,
+    hwnd_wifi: HWND,
     hwnd_autostart: HWND,
-    hwnd_btn_fps: HWND,
+    hwnd_btn_30: HWND,
+    hwnd_btn_45: HWND,
+    hwnd_btn_60: HWND,
     hwnd_edit_logs: HWND,
 }
 
@@ -166,71 +202,27 @@ fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
     unsafe { CreateFontIndirectW(&lf) }
 }
 
-fn create_kokodisplay_icon(hinst: HINSTANCE) -> HICON {
-    // Ícono 32x32 BGRA nítido: letras "KD" sobre fondo verde musgo (#3F5E3D)
-    let mut xor = [0u8; 32 * 32 * 4];
-    let and_mask = [0u8; 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let idx = (y * 32 + x) * 4;
-            let in_bounds = (1..=30).contains(&x) && (1..=30).contains(&y);
-            let corner_cut = ((x == 1 || x == 30) && (y <= 2 || y >= 29))
-                || ((y == 1 || y == 30) && (x <= 2 || x >= 29));
-            let px = if !in_bounds || corner_cut {
-                [0, 0, 0, 0]
-            } else {
-                let on_border = x == 1 || x == 30 || y == 1 || y == 30
-                    || ((x == 2 || x == 29) && (y == 2 || y == 29));
-                let k_stem = (5..=7).contains(&x) && (8..=23).contains(&y);
-                let k_up = (8..=15).contains(&y) && {
-                    let cx = 8 + ((15 - y) * 5) / 7;
-                    (cx..=(cx + 2).min(14)).contains(&x)
-                };
-                let k_dn = (16..=23).contains(&y) && {
-                    let cx = 8 + ((y - 16) * 5) / 7;
-                    (cx..=(cx + 2).min(14)).contains(&x)
-                };
-                let d_stem = (17..=19).contains(&x) && (8..=23).contains(&y);
-                let d_top = (8..=10).contains(&y)
-                    && (19..=(if y == 8 { 23 } else { 24 })).contains(&x);
-                let d_bot = (21..=23).contains(&y)
-                    && (19..=(if y == 23 { 23 } else { 24 })).contains(&x);
-                let d_curve = ((y == 10 || y == 21) && (22..=25).contains(&x))
-                    || ((y == 11 || y == 20) && (23..=26).contains(&x))
-                    || ((12..=19).contains(&y) && (24..=26).contains(&x));
-
-                if k_stem || k_up || k_dn || d_stem || d_top || d_bot || d_curve {
-                    [231, 254, 247, 255]
-                } else if on_border {
-                    [96, 140, 101, 255]
-                } else {
-                    let r = (75 - (y * 22) / 31) as u8;
-                    let g = (111 - (y * 31) / 31) as u8;
-                    let b = (72 - (y * 20) / 31) as u8;
-                    [b, g, r, 255]
-                }
-            };
-            xor[idx] = px[0];
-            xor[idx + 1] = px[1];
-            xor[idx + 2] = px[2];
-            xor[idx + 3] = px[3];
-        }
-    }
-    unsafe {
-        CreateIcon(hinst, 32, 32, 1, 32, and_mask.as_ptr(), xor.as_ptr())
-            .ok()
-            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
-            .unwrap_or_default()
-    }
+fn copy_to_clipboard(text: &str) {
+    let _ = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("Set-Clipboard -Value '{}'", text),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 pub fn run_window_and_tray(start_hidden: bool) -> anyhow::Result<()> {
     unsafe {
         let hmod = GetModuleHandleW(None)?;
         let hinst = HINSTANCE(hmod.0);
-        let app_icon = create_kokodisplay_icon(hinst);
-        let bg_brush = CreateSolidBrush(COLORREF(0x002A_170F)); // #0F172A
 
+        // Load Frieren Staff icon embedded via build.rs winresource (Resource ID 1)
+        let app_icon = LoadIconW(hinst, PCWSTR(1 as _))
+            .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+
+        let bg_brush = CreateSolidBrush(COLORREF(COL_CANVAS));
         let class_name = w!("KokoDisplayHostWindowClass");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -244,8 +236,8 @@ pub fn run_window_and_tray(start_hidden: bool) -> anyhow::Result<()> {
         };
         RegisterClassW(&wc);
 
-        let win_w = 570;
-        let win_h = 500;
+        let win_w = 560;
+        let win_h = 490;
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let pos_x = ((sx - win_w) / 2).max(40);
@@ -254,7 +246,7 @@ pub fn run_window_and_tray(start_hidden: bool) -> anyhow::Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("KokoDisplay Host — Monitor Virtual"),
+            w!("KokoDisplay Host — Virtual Display"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             pos_x,
             pos_y,
@@ -310,7 +302,7 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
         hIcon: icon,
         ..Default::default()
     };
-    let tip = to_wide("KokoDisplay Host — Esperando Samsung Tab A9");
+    let tip = to_wide("KokoDisplay Host — Ready for Android Tablet");
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -328,7 +320,6 @@ unsafe fn show_tray_balloon_once(hwnd: HWND) {
     if already_shown {
         return;
     }
-
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -337,8 +328,8 @@ unsafe fn show_tray_balloon_once(hwnd: HWND) {
         dwInfoFlags: NIIF_INFO,
         ..Default::default()
     };
-    let title = to_wide("KokoDisplay sigue activo");
-    let body = to_wide("Minimizado en iconos ocultos. La pantalla virtual se encenderá al abrir la app en tu Tab A9.");
+    let title = to_wide("KokoDisplay Host");
+    let body = to_wide("Minimized to system tray. Secondary virtual screen turns on automatically upon tablet connection.");
     let tn = title.len().min(nid.szInfoTitle.len());
     nid.szInfoTitle[..tn].copy_from_slice(&title[..tn]);
     let bn = body.len().min(nid.szInfo.len());
@@ -396,10 +387,12 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let font_title = make_font("Segoe UI", -21, 700);
-            let font_ui = make_font("Segoe UI", -14, 400);
-            let font_mono = make_font("Consolas", -13, 400);
+            let font_title = make_font("Segoe UI", -18, 700);
+            let font_ui = make_font("Segoe UI", -13, 400);
+            let font_bold = make_font("Segoe UI", -13, 600);
+            let font_mono = make_font("Consolas", -12, 400);
 
+            // 1. Header: Title + Tray button
             let _lbl_title = create_child(
                 hwnd,
                 w!("STATIC"),
@@ -407,167 +400,243 @@ unsafe extern "system" fn wnd_proc(
                 WS_CHILD | WS_VISIBLE,
                 20,
                 16,
-                280,
+                240,
                 28,
                 ID_LBL_TITLE,
                 font_title,
             );
-            let _lbl_sub = create_child(
+            let _btn_tray = create_child(
                 hwnd,
-                w!("STATIC"),
-                "Pantalla virtual bajo demanda · Samsung Tab A9",
-                WS_CHILD | WS_VISIBLE,
-                20,
-                46,
-                420,
-                20,
-                ID_LBL_SUBTITLE,
-                font_ui,
+                w!("BUTTON"),
+                "Tray",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                440,
+                14,
+                80,
+                30,
+                ID_BTN_TRAY,
+                font_bold,
             );
+
+            // 2. Status line
             let hwnd_status = create_child(
                 hwnd,
                 w!("STATIC"),
-                "En espera — Monitor virtual apagado (0 MB VRAM)",
+                "Standby — Virtual display off (0 MB VRAM)",
                 WS_CHILD | WS_VISIBLE,
                 20,
-                78,
-                512,
-                24,
+                52,
+                500,
+                22,
                 ID_LBL_STATUS,
                 font_ui,
             );
-            let hwnd_network = create_child(
+
+            // 3. USB Card
+            let hwnd_usb = create_child(
                 hwnd,
                 w!("STATIC"),
-                "USB: 127.0.0.1:29500  |  Wi-Fi: detectando...",
+                "USB (ADB): 127.0.0.1:29500",
                 WS_CHILD | WS_VISIBLE,
                 20,
-                104,
-                512,
+                82,
+                230,
                 20,
-                ID_LBL_NETWORK,
+                ID_LBL_USB,
                 font_ui,
             );
+            let _btn_enable_usb = create_child(
+                hwnd,
+                w!("BUTTON"),
+                "Enable USB",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                20,
+                106,
+                100,
+                30,
+                ID_BTN_ENABLE_USB,
+                font_bold,
+            );
 
+            // 4. Wi-Fi Card
+            let hwnd_wifi = create_child(
+                hwnd,
+                w!("STATIC"),
+                "Wi-Fi LAN: detecting...",
+                WS_CHILD | WS_VISIBLE,
+                270,
+                82,
+                250,
+                20,
+                ID_LBL_WIFI,
+                font_ui,
+            );
+            let _btn_copy_ip = create_child(
+                hwnd,
+                w!("BUTTON"),
+                "Copy IP",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                270,
+                106,
+                90,
+                30,
+                ID_BTN_COPY_IP,
+                font_bold,
+            );
+
+            // 5. VFR Limit row
+            let _lbl_vfr = create_child(
+                hwnd,
+                w!("STATIC"),
+                "VFR Limit",
+                WS_CHILD | WS_VISIBLE,
+                20,
+                154,
+                100,
+                24,
+                ID_LBL_VFR,
+                font_ui,
+            );
+            let hwnd_btn_30 = create_child(
+                hwnd,
+                w!("BUTTON"),
+                "30 FPS",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                290,
+                150,
+                70,
+                30,
+                ID_BTN_FPS30,
+                font_bold,
+            );
+            let hwnd_btn_45 = create_child(
+                hwnd,
+                w!("BUTTON"),
+                "45 FPS",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                370,
+                150,
+                70,
+                30,
+                ID_BTN_FPS45,
+                font_bold,
+            );
+            let hwnd_btn_60 = create_child(
+                hwnd,
+                w!("BUTTON"),
+                "60 FPS",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                450,
+                150,
+                70,
+                30,
+                ID_BTN_FPS60,
+                font_bold,
+            );
+
+            // 6. Launch with Windows toggle.
+            // This used to be a native BS_AUTOCHECKBOX control. Native checkboxes draw
+            // their check-square glyph using the system theme's own colors (normally a
+            // light gray/white box), which can't be recolored from here and clashed badly
+            // against the app's dark moss-green palette — that mismatch was a big part of
+            // why the window looked "ugly" next to the custom-painted buttons. It's now a
+            // fully owner-drawn toggle, painted the same way as every other button here,
+            // so it matches the rest of the UI. Checked state lives in UI_STATE instead of
+            // the native BM_GETCHECK/BM_SETCHECK messages.
             let hwnd_autostart = create_child(
                 hwnd,
                 w!("BUTTON"),
-                "Iniciar automáticamente con Windows (minimizado)",
-                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_AUTOCHECKBOX_STYLE),
+                "Launch with Windows (start minimized in tray)",
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
                 20,
-                138,
-                360,
+                196,
+                380,
                 24,
                 ID_CHK_AUTOSTART,
                 font_ui,
             );
-            let auto_on = is_autostart_enabled();
-            SendMessageW(
-                hwnd_autostart,
-                BM_SETCHECK_MSG,
-                WPARAM(usize::from(auto_on)),
-                LPARAM(0),
-            );
 
-            let hwnd_btn_fps = create_child(
+            // 7. Recent activity header + Clear button
+            let _lbl_logs = create_child(
                 hwnd,
-                w!("BUTTON"),
-                "FPS: 45",
-                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
+                w!("STATIC"),
+                "Recent activity",
+                WS_CHILD | WS_VISIBLE,
                 20,
-                172,
-                115,
-                32,
-                ID_BTN_FPS,
-                font_ui,
-            );
-            let _btn_adb = create_child(
-                hwnd,
-                w!("BUTTON"),
-                "Activar USB",
-                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
-                145,
-                172,
-                120,
-                32,
-                ID_BTN_ADB,
-                font_ui,
-            );
-            let _btn_hide = create_child(
-                hwnd,
-                w!("BUTTON"),
-                "Ocultar en bandeja",
-                WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
-                275,
-                172,
-                150,
-                32,
-                ID_BTN_HIDE,
+                236,
+                160,
+                20,
+                ID_LBL_LOGS,
                 font_ui,
             );
             let _btn_clear = create_child(
                 hwnd,
                 w!("BUTTON"),
-                "Limpiar",
+                "Clear",
                 WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW_STYLE),
-                435,
-                172,
-                97,
-                32,
+                450,
+                230,
+                70,
+                26,
                 ID_BTN_CLEAR,
                 font_ui,
             );
 
-            let _lbl_logs = create_child(
-                hwnd,
-                w!("STATIC"),
-                "Actividad y logs en vivo:",
-                WS_CHILD | WS_VISIBLE,
-                20,
-                216,
-                240,
-                20,
-                ID_LBL_LOGS,
-                font_ui,
-            );
-
+            // 8. Log edit box
             let hwnd_edit_logs = create_child(
                 hwnd,
                 w!("EDIT"),
                 "",
                 WINDOW_STYLE(
-                    (WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER).0
+                    (WS_CHILD | WS_VISIBLE | WS_BORDER).0
                         | ES_MULTILINE_STYLE
+                        | ES_READONLY_STYLE
                         | ES_AUTOVSCROLL_STYLE
-                        | ES_READONLY_STYLE,
+                        | WS_VSCROLL.0,
                 ),
                 20,
-                240,
-                512,
-                205,
+                260,
+                500,
+                165,
                 ID_EDIT_LOGS,
                 font_mono,
             );
 
-            let handles = GdiHandles {
-                bg_brush: CreateSolidBrush(COLORREF(0x002A_170F)),           // #0F172A
-                log_brush: CreateSolidBrush(COLORREF(0x001E_110A)),          // #0A111E
-                btn_brush: CreateSolidBrush(COLORREF(0x003B_291E)),          // #1E293B
-                btn_pressed_brush: CreateSolidBrush(COLORREF(0x0055_4133)),  // #334155
-                border_brush: CreateSolidBrush(COLORREF(0x0069_5547)),       // #475569
-                accent_border_brush: CreateSolidBrush(COLORREF(0x00EE_D322)),// #22D3EE
-                font_title,
-                font_ui,
-                font_mono,
-                app_icon: HICON::default(),
-                hwnd_status,
-                hwnd_network,
-                hwnd_autostart,
-                hwnd_btn_fps,
-                hwnd_edit_logs,
-            };
-            GDI.with(|cell| *cell.borrow_mut() = Some(handles));
-            SetTimer(hwnd, 1, 150, None);
+            let bg_brush = CreateSolidBrush(COLORREF(COL_CANVAS));
+            let edit_brush = CreateSolidBrush(COLORREF(COL_EDIT_BG));
+            let btn_normal_brush = CreateSolidBrush(COLORREF(COL_BTN_NORMAL));
+            let btn_pressed_brush = CreateSolidBrush(COLORREF(COL_BTN_PRESSED));
+            let btn_accent_brush = CreateSolidBrush(COLORREF(COL_BTN_ACCENT));
+            let border_normal_brush = CreateSolidBrush(COLORREF(COL_BORDER_NORMAL));
+            let border_accent_brush = CreateSolidBrush(COLORREF(COL_BORDER_ACCENT));
+
+            GDI.with(|cell| {
+                *cell.borrow_mut() = Some(GdiHandles {
+                    bg_brush,
+                    edit_brush,
+                    btn_normal_brush,
+                    btn_pressed_brush,
+                    btn_accent_brush,
+                    border_normal_brush,
+                    border_accent_brush,
+                    font_title,
+                    font_ui,
+                    font_bold,
+                    font_mono,
+                    app_icon: HICON::default(),
+                    hwnd_status,
+                    hwnd_usb,
+                    hwnd_wifi,
+                    hwnd_autostart,
+                    hwnd_btn_30,
+                    hwnd_btn_45,
+                    hwnd_btn_60,
+                    hwnd_edit_logs,
+                });
+            });
+
+            sync_ui_from_shared();
+            SetTimer(hwnd, 1, 200, None);
             LRESULT(0)
         }
 
@@ -578,41 +647,32 @@ unsafe extern "system" fn wnd_proc(
 
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
-            let mut is_status = false;
-            let mut is_sub = false;
-            let mut is_readonly_edit = false;
+            let ctl_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
+
             GDI.with(|cell| {
                 if let Some(ref g) = *cell.borrow() {
-                    is_status = ctrl == g.hwnd_status;
-                    is_readonly_edit = ctrl == g.hwnd_edit_logs;
-                    if is_readonly_edit {
-                        SetTextColor(hdc, COLORREF(0x00E1_D5CB)); // #CBD5E1
-                        SetBkColor(hdc, COLORREF(0x001E_110A));
-                        return;
-                    }
-                    is_sub = !is_status && ctrl != g.hwnd_autostart;
+                    let is_status = ctl_hwnd == g.hwnd_status;
                     let text_col = if is_status {
-                        COLORREF(0x00EE_D322) // #22D3EE cian
-                    } else if is_sub {
-                        COLORREF(0x00F8_FAFC)
+                        let st_text = ui_state().lock().map(|s| s.status_text.clone()).unwrap_or_default();
+                        if st_text.contains("Error") {
+                            TXT_AMBER
+                        } else if st_text.contains("Connected") {
+                            TXT_MINT
+                        } else {
+                            TXT_WHITE
+                        }
                     } else {
-                        COLORREF(0x00E8_DFD4)
+                        TXT_WHITE
                     };
                     SetTextColor(hdc, text_col);
                     SetBkMode(hdc, TRANSPARENT);
                 }
             });
+
             let brush_ptr = GDI.with(|cell| {
                 cell.borrow()
                     .as_ref()
-                    .map(|g| {
-                        if is_readonly_edit {
-                            g.log_brush.0 as isize
-                        } else {
-                            g.bg_brush.0 as isize
-                        }
-                    })
+                    .map(|g| g.bg_brush.0 as isize)
                     .unwrap_or(0)
             });
             LRESULT(brush_ptr)
@@ -620,17 +680,23 @@ unsafe extern "system" fn wnd_proc(
 
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            SetTextColor(hdc, COLORREF(0x00E1_D5CB));
-            SetBkColor(hdc, COLORREF(0x001E_110A));
+            SetTextColor(hdc, TXT_MINT);
+            SetBkColor(hdc, COLORREF(COL_EDIT_BG));
             let brush_ptr = GDI.with(|cell| {
-                cell.borrow().as_ref().map(|g| g.log_brush.0 as isize).unwrap_or(0)
+                cell.borrow()
+                    .as_ref()
+                    .map(|g| g.edit_brush.0 as isize)
+                    .unwrap_or(0)
             });
             LRESULT(brush_ptr)
         }
 
         WM_CTLCOLORBTN => {
             let brush_ptr = GDI.with(|cell| {
-                cell.borrow().as_ref().map(|g| g.bg_brush.0 as isize).unwrap_or(0)
+                cell.borrow()
+                    .as_ref()
+                    .map(|g| g.bg_brush.0 as isize)
+                    .unwrap_or(0)
             });
             LRESULT(brush_ptr)
         }
@@ -639,29 +705,82 @@ unsafe extern "system" fn wnd_proc(
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             GDI.with(|cell| {
                 if let Some(ref g) = *cell.borrow() {
+                    if dis.CtlID == ID_CHK_AUTOSTART as u32 {
+                        // Owner-drawn toggle row: paint the window's own canvas behind it
+                        // (so it blends in instead of looking like a button), then a small
+                        // check-box square on the left, then the label to its right.
+                        FillRect(dis.hDC, &dis.rcItem, g.bg_brush);
+
+                        let checked = ui_state().lock().map(|s| s.autostart_checked).unwrap_or(false);
+                        let box_size = dis.rcItem.bottom - dis.rcItem.top - 6;
+                        let box_top = dis.rcItem.top + 3;
+                        let mut box_rc = dis.rcItem;
+                        box_rc.left += 2;
+                        box_rc.right = box_rc.left + box_size;
+                        box_rc.top = box_top;
+                        box_rc.bottom = box_top + box_size;
+
+                        let box_fill = if checked { g.btn_accent_brush } else { g.btn_normal_brush };
+                        let box_border = if checked { g.border_accent_brush } else { g.border_normal_brush };
+                        FillRect(dis.hDC, &box_rc, box_fill);
+                        FrameRect(dis.hDC, &box_rc, box_border);
+
+                        SetBkMode(dis.hDC, TRANSPARENT);
+                        if checked {
+                            SetTextColor(dis.hDC, TXT_WHITE);
+                            let mut mark: [u16; 2] = [0x2713, 0]; // ✓
+                            let mut mark_rc = box_rc;
+                            DrawTextW(
+                                dis.hDC,
+                                &mut mark[..1],
+                                &mut mark_rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
+                        }
+
+                        let mut buf = [0u16; 128];
+                        let len = GetWindowTextW(dis.hwndItem, &mut buf).max(0) as usize;
+                        let mut label_rc = dis.rcItem;
+                        label_rc.left = box_rc.right + 10;
+                        SetTextColor(dis.hDC, TXT_WHITE);
+                        DrawTextW(
+                            dis.hDC,
+                            &mut buf[..len],
+                            &mut label_rc,
+                            DT_VCENTER | DT_SINGLELINE,
+                        );
+                        return;
+                    }
+
                     let pressed = (dis.itemState.0 & 0x0001) != 0;
-                    let fill = if pressed { g.btn_pressed_brush } else { g.btn_brush };
-                    let border = if dis.CtlID == ID_BTN_FPS as u32 {
-                        g.accent_border_brush
+                    let cur_fps = ui_state().lock().map(|s| s.target_fps.load(Ordering::Relaxed)).unwrap_or(45);
+                    let is_active_fps = (dis.CtlID == ID_BTN_FPS30 as u32 && cur_fps == 30)
+                        || (dis.CtlID == ID_BTN_FPS45 as u32 && cur_fps == 45)
+                        || (dis.CtlID == ID_BTN_FPS60 as u32 && cur_fps == 60);
+
+                    let fill = if pressed {
+                        g.btn_pressed_brush
+                    } else if is_active_fps {
+                        g.btn_accent_brush
                     } else {
-                        g.border_brush
+                        g.btn_normal_brush
                     };
+
+                    let border = if is_active_fps {
+                        g.border_accent_brush
+                    } else {
+                        g.border_normal_brush
+                    };
+
                     FillRect(dis.hDC, &dis.rcItem, fill);
                     FrameRect(dis.hDC, &dis.rcItem, border);
 
                     let mut buf = [0u16; 64];
                     let len = GetWindowTextW(dis.hwndItem, &mut buf).max(0) as usize;
                     let mut rc = dis.rcItem;
-                    SetBkMode(dis.hDC, OPAQUE);
-                    SetBkColor(
-                        dis.hDC,
-                        if pressed {
-                            COLORREF(0x0055_4133)
-                        } else {
-                            COLORREF(0x003B_291E)
-                        },
-                    );
-                    SetTextColor(dis.hDC, COLORREF(0x00FA_F8F8));
+
+                    SetBkMode(dis.hDC, TRANSPARENT);
+                    SetTextColor(dis.hDC, TXT_WHITE);
                     DrawTextW(
                         dis.hDC,
                         &mut buf[..len],
@@ -676,69 +795,81 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let cmd_id = wparam.0 & 0xFFFF;
             match cmd_id {
-                ID_CHK_AUTOSTART => {
-                    GDI.with(|cell| {
-                        if let Some(ref g) = *cell.borrow() {
-                            let checked =
-                                SendMessageW(g.hwnd_autostart, BM_GETCHECK_MSG, WPARAM(0), LPARAM(0)).0
-                                    != 0;
-                            if let Err(e) = set_autostart_enabled(checked) {
-                                push_log(&format!("Error actualizando inicio con Windows: {:#}", e));
-                            } else {
-                                push_log(if checked {
-                                    "Inicio automático con Windows activado."
-                                } else {
-                                    "Inicio automático con Windows desactivado."
-                                });
-                            }
-                        }
-                    });
+                ID_BTN_TRAY => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    show_tray_balloon_once(hwnd);
                 }
-                ID_TRAY_AUTOSTART => {
-                    let next = !is_autostart_enabled();
-                    if set_autostart_enabled(next).is_ok() {
-                        GDI.with(|cell| {
-                            if let Some(ref g) = *cell.borrow() {
-                                SendMessageW(
-                                    g.hwnd_autostart,
-                                    BM_SETCHECK_MSG,
-                                    WPARAM(usize::from(next)),
-                                    LPARAM(0),
-                                );
-                            }
-                        });
-                    }
-                }
-                ID_BTN_FPS => {
-                    if let Ok(mut st) = ui_state().lock() {
-                        let cur = st.target_fps.load(Ordering::Relaxed);
-                        let next = match cur {
-                            30 => 45,
-                            45 => 60,
-                            _ => 30,
-                        };
-                        st.target_fps.store(next, Ordering::Relaxed);
-                        st.fps_dirty = true;
-                        let msg = format!("Tope VFR cambiado a {} FPS desde PC.", next);
-                        if st.logs.len() >= 180 {
-                            st.logs.pop_front();
-                        }
-                        st.logs.push_back(msg);
-                        st.logs_dirty = true;
-                    }
-                    sync_ui_from_shared();
-                }
-                ID_BTN_ADB => {
+
+                ID_BTN_ENABLE_USB => {
                     if let Ok(st) = ui_state().lock() {
                         if let Some(ref cb) = st.on_adb_click {
                             cb();
                         }
                     }
                 }
-                ID_BTN_HIDE => {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    show_tray_balloon_once(hwnd);
+
+                ID_BTN_COPY_IP => {
+                    let ip = ui_state()
+                        .lock()
+                        .map(|s| s.wifi_ip_only.clone())
+                        .unwrap_or_else(|_| "127.0.0.1:29500".to_string());
+                    copy_to_clipboard(&ip);
+                    push_log(&format!("Copied Wi-Fi address ({}) to clipboard.", ip));
                 }
+
+                ID_BTN_FPS30 => {
+                    set_fps(30);
+                }
+
+                ID_BTN_FPS45 => {
+                    set_fps(45);
+                }
+
+                ID_BTN_FPS60 => {
+                    set_fps(60);
+                }
+
+                ID_CHK_AUTOSTART => {
+                    let current = ui_state().lock().map(|s| s.autostart_checked).unwrap_or(false);
+                    let next = !current;
+                    if let Err(e) = set_autostart_enabled(next) {
+                        push_log(&format!("Failed updating Windows startup: {:#}", e));
+                    } else {
+                        if let Ok(mut st) = ui_state().lock() {
+                            st.autostart_checked = next;
+                        }
+                        push_log(if next {
+                            "Launch with Windows enabled (starts minimized in tray)."
+                        } else {
+                            "Launch with Windows disabled."
+                        });
+                        GDI.with(|cell| {
+                            if let Some(ref g) = *cell.borrow() {
+                                let _ = InvalidateRect(g.hwnd_autostart, None, true);
+                            }
+                        });
+                    }
+                }
+
+                ID_TRAY_AUTOSTART => {
+                    let next = !is_autostart_enabled();
+                    if set_autostart_enabled(next).is_ok() {
+                        if let Ok(mut st) = ui_state().lock() {
+                            st.autostart_checked = next;
+                        }
+                        GDI.with(|cell| {
+                            if let Some(ref g) = *cell.borrow() {
+                                let _ = InvalidateRect(g.hwnd_autostart, None, true);
+                            }
+                        });
+                        push_log(if next {
+                            "Launch with Windows enabled."
+                        } else {
+                            "Launch with Windows disabled."
+                        });
+                    }
+                }
+
                 ID_BTN_CLEAR => {
                     if let Ok(mut st) = ui_state().lock() {
                         st.logs.clear();
@@ -746,20 +877,23 @@ unsafe extern "system" fn wnd_proc(
                     }
                     sync_ui_from_shared();
                 }
+
                 ID_TRAY_OPEN => {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd);
                 }
+
                 ID_TRAY_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
+
                 _ => {}
             }
             LRESULT(0)
         }
 
         WM_TRAYICON => {
-            let ev = (lparam.0 as u32) & 0xFFFF;
+            let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -767,32 +901,36 @@ unsafe extern "system" fn wnd_proc(
                 }
                 WM_RBUTTONUP => {
                     if let Ok(menu) = CreatePopupMenu() {
-                        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, w!("Abrir KokoDisplay"));
+                        let auto_on = is_autostart_enabled();
+
+                        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, w!("Open KokoDisplay"));
+                        let mut auto_flag = MF_STRING;
+                        if auto_on {
+                            auto_flag |= MF_CHECKED;
+                        } else {
+                            auto_flag |= MF_UNCHECKED;
+                        }
                         let _ = AppendMenuW(
                             menu,
-                            MF_STRING,
+                            auto_flag,
                             ID_TRAY_AUTOSTART,
-                            w!("Iniciar con Windows"),
+                            w!("Launch with Windows"),
                         );
-                        let checked = if is_autostart_enabled() {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        };
+                        let checked = if auto_on { MF_CHECKED } else { MF_UNCHECKED };
                         let _ = CheckMenuItem(
                             menu,
                             ID_TRAY_AUTOSTART as u32,
                             (MF_BYCOMMAND | checked).0,
                         );
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, w!("Salir"));
+                        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, w!("Exit"));
 
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
                         let _ = SetForegroundWindow(hwnd);
                         let _ = TrackPopupMenu(
                             menu,
-                            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
                             pt.x,
                             pt.y,
                             0,
@@ -808,7 +946,6 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_CLOSE => {
-            // Al presionar "X" se oculta en iconos ocultos en lugar de cerrar el servidor
             let _ = ShowWindow(hwnd, SW_HIDE);
             show_tray_balloon_once(hwnd);
             LRESULT(0)
@@ -819,17 +956,16 @@ unsafe extern "system" fn wnd_proc(
             GDI.with(|cell| {
                 if let Some(g) = cell.borrow_mut().take() {
                     let _ = DeleteObject(HGDIOBJ(g.bg_brush.0));
-                    let _ = DeleteObject(HGDIOBJ(g.log_brush.0));
-                    let _ = DeleteObject(HGDIOBJ(g.btn_brush.0));
+                    let _ = DeleteObject(HGDIOBJ(g.edit_brush.0));
+                    let _ = DeleteObject(HGDIOBJ(g.btn_normal_brush.0));
                     let _ = DeleteObject(HGDIOBJ(g.btn_pressed_brush.0));
-                    let _ = DeleteObject(HGDIOBJ(g.border_brush.0));
-                    let _ = DeleteObject(HGDIOBJ(g.accent_border_brush.0));
+                    let _ = DeleteObject(HGDIOBJ(g.btn_accent_brush.0));
+                    let _ = DeleteObject(HGDIOBJ(g.border_normal_brush.0));
+                    let _ = DeleteObject(HGDIOBJ(g.border_accent_brush.0));
                     let _ = DeleteObject(HGDIOBJ(g.font_title.0));
                     let _ = DeleteObject(HGDIOBJ(g.font_ui.0));
+                    let _ = DeleteObject(HGDIOBJ(g.font_bold.0));
                     let _ = DeleteObject(HGDIOBJ(g.font_mono.0));
-                    if !g.app_icon.is_invalid() {
-                        let _ = DestroyIcon(g.app_icon);
-                    }
                 }
             });
             PostQuitMessage(0);
@@ -840,52 +976,70 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn sync_ui_from_shared() {
+fn set_fps(fps: u8) {
+    if let Ok(mut st) = ui_state().lock() {
+        st.target_fps.store(fps, Ordering::Relaxed);
+        st.fps_dirty = true;
+        let msg = format!("VFR cap updated to {} FPS from PC.", fps);
+        if st.logs.len() >= 180 {
+            st.logs.pop_front();
+        }
+        st.logs.push_back(msg);
+        st.logs_dirty = true;
+    }
+    sync_ui_from_shared();
+}
+
+fn sync_ui_from_shared() {
     let snapshot = {
         let Ok(mut st) = ui_state().lock() else {
             return;
         };
-        if !st.status_dirty && !st.logs_dirty && !st.fps_dirty {
-            return;
-        }
         let status = if st.status_dirty {
             st.status_dirty = false;
-            Some((st.status_text.clone(), st.network_text.clone()))
+            Some((st.status_text.clone(), st.usb_text.clone(), st.wifi_text.clone()))
         } else {
             None
         };
-        let fps = if st.fps_dirty {
-            st.fps_dirty = false;
-            Some(st.target_fps.load(Ordering::Relaxed))
-        } else {
-            None
-        };
+        let fps_changed = st.fps_dirty;
+        st.fps_dirty = false;
         let logs = if st.logs_dirty {
             st.logs_dirty = false;
-            Some(st.logs.iter().cloned().collect::<Vec<_>>().join("\r\n"))
+            Some(st.logs.iter().cloned().collect::<Vec<_>>())
         } else {
             None
         };
-        (status, fps, logs)
+        (status, fps_changed, logs)
     };
 
+    let (status_opt, fps_changed, logs_opt) = snapshot;
+
     GDI.with(|cell| {
-        if let Some(ref g) = *cell.borrow() {
-            if let Some((status_txt, net_txt)) = snapshot.0 {
-                let sw = to_wide(&status_txt);
-                let _ = SetWindowTextW(g.hwnd_status, PCWSTR(sw.as_ptr()));
-                let nw = to_wide(&net_txt);
-                let _ = SetWindowTextW(g.hwnd_network, PCWSTR(nw.as_ptr()));
+        let borrow = cell.borrow();
+        let Some(ref g) = *borrow else {
+            return;
+        };
+        unsafe {
+            if let Some((status, usb, wifi)) = status_opt {
+                let ws = to_wide(&status);
+                let _ = SetWindowTextW(g.hwnd_status, PCWSTR(ws.as_ptr()));
+                let wu = to_wide(&usb);
+                let _ = SetWindowTextW(g.hwnd_usb, PCWSTR(wu.as_ptr()));
+                let ww = to_wide(&wifi);
+                let _ = SetWindowTextW(g.hwnd_wifi, PCWSTR(ww.as_ptr()));
             }
-            if let Some(fps) = snapshot.1 {
-                let fw = to_wide(&format!("FPS: {}", fps));
-                let _ = SetWindowTextW(g.hwnd_btn_fps, PCWSTR(fw.as_ptr()));
+
+            if fps_changed {
+                let _ = InvalidateRect(g.hwnd_btn_30, None, true);
+                let _ = InvalidateRect(g.hwnd_btn_45, None, true);
+                let _ = InvalidateRect(g.hwnd_btn_60, None, true);
             }
-            if let Some(logs_txt) = snapshot.2 {
-                let lw = to_wide(&logs_txt);
-                let len = lw.len().saturating_sub(1);
-                let _ = SetWindowTextW(g.hwnd_edit_logs, PCWSTR(lw.as_ptr()));
-                SendMessageW(g.hwnd_edit_logs, EM_SETSEL_MSG, WPARAM(len), LPARAM(len as isize));
+
+            if let Some(lines) = logs_opt {
+                let combined = lines.join("\r\n");
+                let wide = to_wide(&combined);
+                let _ = SetWindowTextW(g.hwnd_edit_logs, PCWSTR(wide.as_ptr()));
+                SendMessageW(g.hwnd_edit_logs, EM_SETSEL_MSG, WPARAM(usize::MAX), LPARAM(-1));
                 SendMessageW(g.hwnd_edit_logs, EM_SCROLLCARET_MSG, WPARAM(0), LPARAM(0));
             }
         }
@@ -922,9 +1076,8 @@ fn set_autostart_enabled(enable: bool) -> anyhow::Result<()> {
             &mut hkey,
         );
         if res.is_err() {
-            return Err(anyhow::anyhow!("No se pudo abrir la clave Run del registro"));
+            return Err(anyhow::anyhow!("Could not open registry Run key"));
         }
-
         let op_res = if enable {
             let mut path_buf = vec![0u16; 1024];
             let len = GetModuleFileNameW(None, &mut path_buf) as usize;
@@ -937,9 +1090,8 @@ fn set_autostart_enabled(enable: bool) -> anyhow::Result<()> {
             RegDeleteValueW(hkey, w!("KokoDisplayHost"))
         };
         let _ = RegCloseKey(hkey);
-
         if enable && op_res.is_err() {
-            return Err(anyhow::anyhow!("No se pudo guardar la entrada de inicio"));
+            return Err(anyhow::anyhow!("Could not save startup entry"));
         }
         Ok(())
     }

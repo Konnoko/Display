@@ -46,13 +46,13 @@ fn main() -> Result<()> {
         }),
     );
 
-    let local_ip = detect_local_ipv4().unwrap_or_else(|| "No detectada".to_string());
+    let local_ip = detect_local_ipv4().unwrap_or_else(|| "Not detected".to_string());
     tray_ui::set_network_info(&format!(
         "USB: 127.0.0.1:{}  |  Wi-Fi: {}:{}",
         DEFAULT_PORT, local_ip, DEFAULT_PORT
     ));
     tray_ui::push_log(&format!(
-        "Host listo en puerto {} (Wi-Fi LAN: {})",
+        "Host ready on port {} (Wi-Fi LAN: {})",
         DEFAULT_PORT, local_ip
     ));
 
@@ -73,8 +73,8 @@ fn main() -> Result<()> {
         let listener = match TcpListener::bind(&addr) {
             Ok(l) => l,
             Err(e) => {
-                tray_ui::set_status(&format!("Error: puerto {} ocupado", DEFAULT_PORT));
-                tray_ui::push_log(&format!("No se pudo abrir puerto {}: {}", DEFAULT_PORT, e));
+                tray_ui::set_status(&format!("Error: port {} is already in use", DEFAULT_PORT));
+                tray_ui::push_log(&format!("Could not open port {}: {}", DEFAULT_PORT, e));
                 return;
             }
         };
@@ -84,12 +84,12 @@ fn main() -> Result<()> {
                 Ok(client) => {
                     let _ = client.set_nodelay(true);
                     if let Err(e) = handle_client(client, &fps_server) {
-                        tray_ui::push_log(&format!("Sesión finalizada: {:#}", e));
+                        tray_ui::push_log(&format!("Session ended: {:#}", e));
                     }
-                    tray_ui::set_status("En espera — Monitor virtual apagado (0 MB VRAM)");
-                    tray_ui::push_log("Monitor virtual apagado. Esperando nueva conexión de la Tab A9...");
+                    tray_ui::set_status("Standby — Virtual display off (0 MB VRAM)");
+                    tray_ui::push_log("Virtual display off. Waiting for tablet connection...");
                 }
-                Err(e) => tray_ui::push_log(&format!("Error aceptando conexión: {}", e)),
+                Err(e) => tray_ui::push_log(&format!("Error accepting connection: {}", e)),
             }
         }
     });
@@ -101,7 +101,7 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
     let peer = stream
         .peer_addr()
         .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "desconocido".to_string());
+        .unwrap_or_else(|_| "unknown".to_string());
 
     // 1. Esperar Handshake de la Samsung Tab A9
     let (width, height, refresh_hz, initial_dpi) = match Packet::read_from(&mut stream)? {
@@ -111,14 +111,14 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
             refresh_hz,
             dpi_percent,
         } => (width as u32, height as u32, refresh_hz as u32, dpi_percent),
-        other => anyhow::bail!("Se esperaba Handshake, llegó {:?}", other),
+        other => anyhow::bail!("Expected Handshake packet, received {:?}", other),
     };
 
     tray_ui::push_log(&format!(
-        "Tab A9 conectada desde {} ({}x{} @ {}Hz)",
+        "Tablet connected from {} ({}x{} @ {}Hz)",
         peer, width, height, refresh_hz
     ));
-    tray_ui::set_status("Iniciando monitor virtual secundario...");
+    tray_ui::set_status("Starting virtual secondary display...");
 
     // 2. Crear monitor virtual bajo demanda y aplicar escala DPI por defecto
     let vmon = VirtualMonitor::attach_or_find(width, height, refresh_hz.min(60))?;
@@ -127,10 +127,10 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
     vmon.ping_keepalive();
     match dpi::set_monitor_dpi_percent(&active_device_name, initial_dpi) {
         Ok(rep) => tray_ui::push_log(&format!(
-            "DPI aplicado al monitor virtual: {}% (rango Windows: {}%–{}%)",
+            "Virtual display DPI set to {}% (Windows range: {}%–{}%)",
             rep.applied, rep.min_allowed, rep.max_allowed
         )),
-        Err(e) => tray_ui::push_log(&format!("Aviso aplicando DPI inicial: {:#}", e)),
+        Err(e) => tray_ui::push_log(&format!("Initial DPI warning: {:#}", e)),
     }
     thread::sleep(Duration::from_millis(300));
     vmon.ping_keepalive();
@@ -153,7 +153,7 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
     if let Some(cap) = capturer.as_ref() {
         let cur_fps = target_fps.load(Ordering::Relaxed);
         tray_ui::set_status(&format!(
-            "Conectado ({}) — {}x{} • {} FPS",
+            "Connected ({}) — {}x{} · {} FPS",
             if peer == "127.0.0.1" { "USB" } else { "Wi-Fi" },
             cap.width,
             cap.height,
@@ -190,7 +190,7 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
                         if let Ok(mut inj) = injector_rx.write() {
                             inj.refresh_rect(&device_name_rx);
                         }
-                        tray_ui::push_log(&format!("DPI virtual ajustado a {}%", rep.applied));
+                        tray_ui::push_log(&format!("Virtual DPI adjusted to {}%", rep.applied));
                     }
                 }
                 Ok(Packet::SetTargetFps { fps }) => {
@@ -198,10 +198,10 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
                     fps_rx.store(clamped, Ordering::Relaxed);
                     tray_ui::notify_fps_changed();
                     tray_ui::set_status(&format!(
-                        "Conectado ({}) — {}x{} • {} FPS",
+                        "Connected ({}) — {}x{} · {} FPS",
                         transport_label, stream_w, stream_h, clamped
                     ));
-                    tray_ui::push_log(&format!("Tope VFR actualizado a {} FPS desde tablet.", clamped));
+                    tray_ui::push_log(&format!("VFR cap updated to {} FPS from tablet.", clamped));
                 }
                 Ok(Packet::Ping(_)) => {}
                 Ok(_) => {}
@@ -254,7 +254,7 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
             CaptureOutcome::Frame(tex) => {
                 let enc_res = match encoder.as_mut() {
                     Some(enc) => enc.encode_bgra_texture(&tex),
-                    None => Err(anyhow::anyhow!("Encoder no inicializado")),
+                    None => Err(anyhow::anyhow!("Encoder not initialized")),
                 };
                 if let Some(cap) = capturer.as_ref() {
                     cap.release_frame();
@@ -274,7 +274,7 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
                     Ok(None) => {}
                     Err(e) => {
                         tray_ui::push_log(&format!(
-                            "Error de codificación ({:#}); recuperando...",
+                            "Encoding error ({:#}); recovering...",
                             e
                         ));
                         if !recover_capture_pipeline(
@@ -294,7 +294,11 @@ fn handle_client(mut stream: TcpStream, target_fps: &Arc<AtomicU8>) -> Result<()
         }
     }
 
+    let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = rx_thread.join();
+    drop(encoder);
+    drop(capturer);
+    drop(vmon);
     Ok(())
 }
 
@@ -307,7 +311,7 @@ fn recover_capture_pipeline(
     running: &Arc<AtomicBool>,
     last_keepalive: &mut Instant,
 ) -> Result<bool> {
-    tray_ui::push_log("Reintentando captura DXGI tras cambio de modo o resolución...");
+    tray_ui::push_log("Recovering DXGI capture after mode or overlay change...");
     let mut last_err = String::new();
 
     for attempt in 1..=25 {
@@ -322,7 +326,7 @@ fn recover_capture_pipeline(
 
         if let Some(found) = vdd::find_virtual_display_device_name() {
             if !found.eq_ignore_ascii_case(device_name) {
-                tray_ui::push_log(&format!("Monitor virtual movido de {} a {}", device_name, found));
+                tray_ui::push_log(&format!("Virtual display moved from {} to {}", device_name, found));
                 *device_name = found;
             }
         }
@@ -330,7 +334,7 @@ fn recover_capture_pipeline(
         if attempt == 6 {
             if let Ok(Some(rep)) = dpi::clamp_if_above_max(device_name) {
                 tray_ui::push_log(&format!(
-                    "DPI ajustado a {}% para recuperar DXGI.",
+                    "DPI adjusted to {}% to recover DXGI.",
                     rep.applied
                 ));
                 thread::sleep(Duration::from_millis(250));
@@ -355,7 +359,7 @@ fn recover_capture_pipeline(
                         inj.refresh_rect(device_name);
                     }
                     tray_ui::push_log(&format!(
-                        "Captura DXGI recuperada ({}x{}, intento {})",
+                        "DXGI capture recovered ({}x{}, attempt {})",
                         cap.width, cap.height, attempt
                     ));
                     return Ok(true);
@@ -389,7 +393,7 @@ fn recover_capture_pipeline(
                     inj.refresh_rect(device_name);
                 }
                 tray_ui::push_log(&format!(
-                    "Pipeline D3D11/NVENC reconstruido ({}x{}, intento {})",
+                    "D3D11/NVENC pipeline rebuilt ({}x{}, attempt {})",
                     w, h, attempt
                 ));
                 return Ok(true);
@@ -403,7 +407,7 @@ fn recover_capture_pipeline(
         }
     }
     Err(anyhow::anyhow!(
-        "No se pudo recuperar la captura DXGI tras 25 intentos ({})",
+        "Could not recover DXGI capture after 25 attempts ({})",
         last_err
     ))
 }
@@ -447,7 +451,7 @@ fn try_adb_reverse(verbose: bool) {
             .output();
         if let Ok(out) = res {
             if out.status.success() {
-                tray_ui::push_log(&format!("Túnel USB (adb reverse tcp:{}) activo.", DEFAULT_PORT));
+                tray_ui::push_log(&format!("USB tunnel (adb reverse tcp:{}) active.", DEFAULT_PORT));
                 return;
             } else if verbose {
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -457,6 +461,6 @@ fn try_adb_reverse(verbose: bool) {
         }
     }
     if verbose {
-        tray_ui::push_log("No se encontró adb.exe o la Tab A9 no está conectada por USB.");
+        tray_ui::push_log("adb.exe not found or tablet not connected over USB.");
     }
 }

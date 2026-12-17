@@ -11,6 +11,7 @@ const DPI_STEPS_PERCENT: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350,
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
 const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
 
+#[allow(dead_code)]
 pub struct DpiApplyReport {
     pub requested: u16,
     pub applied: u16,
@@ -53,7 +54,7 @@ fn query_dpi_scale(adapter_id: LUID, source_id: u32) -> Result<DisplayConfigSour
 
     let status = unsafe { DisplayConfigGetDeviceInfo(&mut get_dpi.header) };
     if status != 0 {
-        return Err(anyhow!("DisplayConfigGetDeviceInfo(-3) falló: {}", status));
+        return Err(anyhow!("DisplayConfigGetDeviceInfo(-3) failed: {}", status));
     }
     Ok(get_dpi)
 }
@@ -100,7 +101,7 @@ pub fn set_monitor_dpi_percent(target_gdi_device: &str, desired_percent: u16) ->
         let clamped_rel = unclamped_rel.clamp(get_dpi.min_scale_rel, get_dpi.max_scale_rel);
         let status_clamped = apply_dpi_rel(adapter_id, source_id, clamped_rel);
         if status_clamped != 0 && status_unclamped != 0 {
-            return Err(anyhow!("DisplayConfigSetDeviceInfo(-4) falló: {}", status_clamped));
+            return Err(anyhow!("DisplayConfigSetDeviceInfo(-4) failed: {}", status_clamped));
         }
         after = query_dpi_scale(adapter_id, source_id).unwrap_or(DisplayConfigSourceDpiScaleGet {
             header: get_dpi.header,
@@ -170,5 +171,5 @@ fn find_source_ids_for_gdi_name(target_gdi_device: &str) -> Result<(LUID, u32)> 
             }
         }
     }
-    Err(anyhow!("No se encontró el sourceId CCD para {}", target_gdi_device))
+    Err(anyhow!("CCD sourceId not found for {}", target_gdi_device))
 }
