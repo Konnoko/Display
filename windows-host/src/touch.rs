@@ -24,7 +24,7 @@ pub struct VirtualTouchInjector {
 impl VirtualTouchInjector {
     pub fn new(device_name: &str) -> Result<Self> {
         unsafe {
-            // Máximo 10 dedos simultáneos en Windows 11
+            // Up to 10 simultaneous touch contacts on Windows 11
             let _ = InitializeTouchInjection(10, TOUCH_FEEDBACK_DEFAULT);
         }
         Ok(Self {

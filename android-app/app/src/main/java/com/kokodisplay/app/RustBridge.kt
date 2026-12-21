@@ -6,6 +6,10 @@ interface FrameCallback {
 }
 
 object RustBridge {
+    const val NAV_BACK = 0
+    const val NAV_RELOAD = 1
+    const val NAV_PLAY_PAUSE = 2
+
     init {
         System.loadLibrary("kokodisplay_android")
     }
@@ -21,6 +25,10 @@ object RustBridge {
     )
 
     external fun disconnect()
+
     external fun sendTouch(pointerId: Int, actionCode: Int, xNorm: Float, yNorm: Float)
+
     external fun sendTargetFps(fps: Int)
+
+    external fun sendVirtualNav(actionCode: Int)
 }

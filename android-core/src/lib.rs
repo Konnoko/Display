@@ -1,7 +1,7 @@
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jfloat, jint};
 use jni::{JNIEnv, JavaVM};
-use kokodisplay_protocol::{Packet, TouchAction};
+use kokodisplay_protocol::{Packet, TouchAction, VirtualNavAction};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,7 +80,7 @@ pub extern "system" fn Java_com_kokodisplay_app_RustBridge_connect(
         let sock_addr = match addr_str.to_socket_addrs().ok().and_then(|mut it| it.next()) {
             Some(a) => a,
             None => {
-                notify_state(&jvm, &cb_ref, false, "Dirección IP no válida");
+                notify_state(&jvm, &cb_ref, false, "Invalid IP address");
                 return;
             }
         };
@@ -92,7 +92,12 @@ pub extern "system" fn Java_com_kokodisplay_app_RustBridge_connect(
             }
             Err(_) => {
                 if ACTIVE_SESSION.load(Ordering::SeqCst) == session_id {
-                    notify_state(&jvm, &cb_ref, false, "No se encontró el PC (toca ↻ para reintentar)");
+                    notify_state(
+                        &jvm,
+                        &cb_ref,
+                        false,
+                        "Host PC not found — tap refresh to retry",
+                    );
                 }
                 return;
             }
@@ -110,7 +115,7 @@ pub extern "system" fn Java_com_kokodisplay_app_RustBridge_connect(
             dpi_percent: dpi_percent as u16,
         };
         if handshake.write_to(&mut stream).is_err() {
-            notify_state(&jvm, &cb_ref, false, "Error iniciando sesión");
+            notify_state(&jvm, &cb_ref, false, "Failed to start display session");
             return;
         }
 
@@ -128,13 +133,16 @@ pub extern "system" fn Java_com_kokodisplay_app_RustBridge_connect(
             }
         }
 
-        notify_state(&jvm, &cb_ref, true, "Conectado");
+        notify_state(&jvm, &cb_ref, true, "Connected");
 
         while let Ok(pkt) = Packet::read_from(&mut stream) {
             if ACTIVE_SESSION.load(Ordering::SeqCst) != session_id {
                 break;
             }
-            if let Packet::VideoFrame { pts_ms, payload, .. } = pkt {
+            if let Packet::VideoFrame {
+                pts_ms, payload, ..
+            } = pkt
+            {
                 if let Ok(mut jenv) = jvm.attach_current_thread() {
                     if let Ok(jbytes) = jenv.byte_array_from_slice(&payload) {
                         let _ = jenv.call_method(
@@ -150,7 +158,7 @@ pub extern "system" fn Java_com_kokodisplay_app_RustBridge_connect(
 
         if ACTIVE_SESSION.load(Ordering::SeqCst) == session_id {
             close_active_socket();
-            notify_state(&jvm, &cb_ref, false, "Sesión desconectada");
+            notify_state(&jvm, &cb_ref, false, "Session disconnected");
         }
     });
 }
@@ -193,6 +201,27 @@ pub extern "system" fn Java_com_kokodisplay_app_RustBridge_sendTargetFps(
     let pkt = Packet::SetTargetFps {
         fps: (fps as u8).clamp(15, 60),
     };
+    if let Ok(mut guard) = tx_slot().lock() {
+        if let Some(stream) = guard.as_mut() {
+            let _ = pkt.write_to(stream);
+            let _ = stream.flush();
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_kokodisplay_app_RustBridge_sendVirtualNav(
+    _env: JNIEnv,
+    _class: JClass,
+    action_code: jint,
+) {
+    let action = match action_code {
+        0 => VirtualNavAction::Back,
+        1 => VirtualNavAction::Reload,
+        2 => VirtualNavAction::PlayPause,
+        _ => return,
+    };
+    let pkt = Packet::VirtualNav { action };
     if let Ok(mut guard) = tx_slot().lock() {
         if let Some(stream) = guard.as_mut() {
             let _ = pkt.write_to(stream);

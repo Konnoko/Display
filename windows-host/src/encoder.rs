@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, HRESULT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext,
@@ -262,14 +263,18 @@ impl HardwareH264Encoder {
             if self.event_gen.is_some() {
                 self.drain_events(false)?;
                 while self.pending_need_input == 0 {
-                    self.drain_events(true)?;
+                    if !self.wait_one_event(Duration::from_millis(2000))? {
+                        return Err(anyhow!("El codificador no respondió (timeout esperando entrada)"));
+                    }
                 }
                 self.mft.ProcessInput(0, &sample, 0)?;
                 self.pending_need_input -= 1;
 
                 self.drain_events(false)?;
                 while self.pending_have_output == 0 && self.pending_need_input == 0 {
-                    self.drain_events(true)?;
+                    if !self.wait_one_event(Duration::from_millis(2000))? {
+                        return Err(anyhow!("El codificador no respondió (timeout esperando salida)"));
+                    }
                 }
                 if self.pending_have_output > 0 {
                     self.pending_have_output -= 1;
@@ -280,6 +285,23 @@ impl HardwareH264Encoder {
                 self.mft.ProcessInput(0, &sample, 0)?;
                 self.pull_output()
             }
+        }
+    }
+
+    /// Espera un evento del MFT con límite de tiempo (nunca bloquea para siempre).
+    /// Devuelve true si llegó algún evento nuevo, false si venció el plazo.
+    unsafe fn wait_one_event(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let before = self.pending_need_input + self.pending_have_output;
+            self.drain_events(false)?;
+            if self.pending_need_input + self.pending_have_output != before {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

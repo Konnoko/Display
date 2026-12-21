@@ -2,6 +2,7 @@ use std::io::{self, Read, Write};
 
 pub const DEFAULT_PORT: u16 = 29500;
 pub const DISCOVERY_PORT: u16 = 29501;
+
 const MAGIC: [u8; 2] = *b"TD";
 
 #[repr(u8)]
@@ -20,7 +21,32 @@ impl TouchAction {
             1 => Ok(Self::Move),
             2 => Ok(Self::Up),
             3 => Ok(Self::Cancel),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Acción táctil inválida")),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid touch action",
+            )),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualNavAction {
+    Back = 0,
+    Reload = 1,
+    PlayPause = 2,
+}
+
+impl VirtualNavAction {
+    pub fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::Back),
+            1 => Ok(Self::Reload),
+            2 => Ok(Self::PlayPause),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid virtual navigation action",
+            )),
         }
     }
 }
@@ -56,6 +82,9 @@ pub enum Packet {
     Pong(u32),
     SetTargetFps {
         fps: u8,
+    },
+    VirtualNav {
+        action: VirtualNavAction,
     },
 }
 
@@ -123,10 +152,14 @@ impl Packet {
                 body.push(0x08);
                 body.push(*fps);
             }
+            Packet::VirtualNav { action } => {
+                body.push(0x09);
+                body.push(*action as u8);
+            }
         }
 
         let len = u32::try_from(body.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Paquete demasiado grande"))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Packet payload too large"))?;
         w.write_all(&MAGIC)?;
         w.write_all(&len.to_le_bytes())?;
         w.write_all(&body)?;
@@ -137,13 +170,15 @@ impl Packet {
         let mut header = [0u8; 6];
         r.read_exact(&mut header)?;
         if header[0..2] != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Cabecera inválida"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid packet header"));
         }
         let len = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
         if len == 0 || len > 8 * 1024 * 1024 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Longitud fuera de rango"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Packet length out of bounds",
+            ));
         }
-
         let mut buf = vec![0u8; len];
         r.read_exact(&mut buf)?;
 
@@ -173,10 +208,20 @@ impl Packet {
                 pts_ms: u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
                 payload: buf[6..].to_vec(),
             }),
-            0x06 if buf.len() == 5 => Ok(Packet::Ping(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]))),
-            0x07 if buf.len() == 5 => Ok(Packet::Pong(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]))),
+            0x06 if buf.len() == 5 => {
+                Ok(Packet::Ping(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])))
+            }
+            0x07 if buf.len() == 5 => {
+                Ok(Packet::Pong(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])))
+            }
             0x08 if buf.len() == 2 => Ok(Packet::SetTargetFps { fps: buf[1] }),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Tipo de paquete desconocido")),
+            0x09 if buf.len() == 2 => Ok(Packet::VirtualNav {
+                action: VirtualNavAction::from_u8(buf[1])?,
+            }),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unknown packet type",
+            )),
         }
     }
 }
@@ -187,7 +232,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn roundtrip_handshake_and_touch() {
+    fn roundtrip_handshake_fps_and_virtual_nav() {
         let mut bytes = Vec::new();
         let pkt = Packet::Handshake {
             width: 1340,
@@ -200,8 +245,25 @@ mod tests {
         assert_eq!(pkt, decoded);
 
         let mut fps_bytes = Vec::new();
-        let fps_pkt = Packet::SetTargetFps { fps: 45 };
+        let fps_pkt = Packet::SetTargetFps { fps: 60 };
         fps_pkt.write_to(&mut fps_bytes).unwrap();
-        assert_eq!(fps_pkt, Packet::read_from(&mut Cursor::new(fps_bytes)).unwrap());
+        assert_eq!(
+            fps_pkt,
+            Packet::read_from(&mut Cursor::new(fps_bytes)).unwrap()
+        );
+
+        for action in [
+            VirtualNavAction::Back,
+            VirtualNavAction::Reload,
+            VirtualNavAction::PlayPause,
+        ] {
+            let mut nav_bytes = Vec::new();
+            let nav_pkt = Packet::VirtualNav { action };
+            nav_pkt.write_to(&mut nav_bytes).unwrap();
+            assert_eq!(
+                nav_pkt,
+                Packet::read_from(&mut Cursor::new(nav_bytes)).unwrap()
+            );
+        }
     }
 }

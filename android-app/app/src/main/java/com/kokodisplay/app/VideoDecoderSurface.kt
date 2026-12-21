@@ -38,7 +38,6 @@ class VideoDecoderSurface(
                     inputBuffer?.put(data)
                     codec.queueInputBuffer(inIndex, 0, data.size, ptsMs * 1000L, 0)
                 }
-
                 val info = MediaCodec.BufferInfo()
                 var outIndex = codec.dequeueOutputBuffer(info, 0)
                 while (outIndex >= 0) {
@@ -46,7 +45,7 @@ class VideoDecoderSurface(
                     outIndex = codec.dequeueOutputBuffer(info, 0)
                 }
             } catch (_: Exception) {
-                // Ignorar frames tardíos si el Surface se está reiniciando
+                // Ignore late frames while the Surface is restarting
             }
         }
     }

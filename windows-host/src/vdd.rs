@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use windows::core::{GUID, PCWSTR};
@@ -158,6 +159,21 @@ impl VirtualMonitor {
         };
         vm.set_resolution(width, height, refresh_hz)?;
         Ok(vm)
+    }
+
+    /// Lanza un hilo dedicado que mantiene vivo el Parsec VDD (ping cada 100 ms) hasta que `stop` sea true.
+    /// Así el monitor virtual no depende de que el hilo de captura/codificación/envío siga respondiendo.
+    /// Devuelve None si el driver activo no usa handle propio (MttVDD / SudoVDA).
+    pub fn spawn_keepalive(&self, stop: Arc<AtomicBool>) -> Option<thread::JoinHandle<()>> {
+        let raw = self.handle?.0 as isize;
+        Some(thread::spawn(move || {
+            let in_buf = [0u8; 32];
+            while !stop.load(Ordering::Relaxed) {
+                let handle = HANDLE(raw as *mut core::ffi::c_void);
+                let _ = vdd_ioctl(handle, IOCTL_VDD_UPDATE, &in_buf, None);
+                thread::sleep(Duration::from_millis(100));
+            }
+        }))
     }
 
     /// Keeps the Parsec VDD virtual display alive (call every ~100ms).

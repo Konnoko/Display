@@ -268,6 +268,15 @@ impl DxgiMonitorCapturer {
         }
     }
 
+    /// Recompone el último frame de escritorio ya copiado (sin adquirir uno nuevo).
+    /// Sirve para reenviar el estado final cuando se saltaron frames por red lenta.
+    pub fn compose_latest(&self) -> Result<ID3D11Texture2D> {
+        if !self.has_desktop_frame {
+            return Err(anyhow!("Aún no hay frame de escritorio"));
+        }
+        unsafe { self.compose_output_texture() }
+    }
+
     pub fn release_frame(&self) {
         // La superficie DXGI ya se libera inmediatamente después de copiarla a desktop_tex
     }
